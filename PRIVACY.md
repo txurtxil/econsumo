@@ -1,6 +1,6 @@
 # Política de privacidad — eConsumo
 
-**Última actualización: septiembre de 2026**
+**Última actualización: 15 de diciembre de 2026**
 
 eConsumo es una app personal y de código abierto
 ([github.com/txurtxil/econsumo](https://github.com/txurtxil/econsumo)) para consultar

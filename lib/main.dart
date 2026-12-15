@@ -8,7 +8,7 @@ import 'package:http/http.dart' as http;
 import 'dart:convert';
 import 'dart:async';
 
-const String kAppVersion = '40.0.1';
+const String kAppVersion = '41.0.0';
 
 // Credenciales de Datadis en almacenamiento seguro (Keystore de Android).
 // Antes iban en SharedPreferences en texto plano (pendiente de seguridad nº1).
@@ -17,7 +17,7 @@ const FlutterSecureStorage _secureStorage = FlutterSecureStorage();
 // Día de inicio del ciclo de facturación (Octopus: lecturas del 15 al 14).
 int DIA_CORTE_OCTOPUS = 15; // Configurable desde la app (guardado en prefs como 'dia_corte')
 
-bool _esFestivoNacional(DateTime d) {
+bool esFestivoNacional(DateTime d) {
   final festivos = {
     "2024-01-01", "2024-01-06", "2024-03-29", "2024-05-01", "2024-08-15",
     "2024-10-12", "2024-11-01", "2024-12-06", "2024-12-08", "2024-12-25",
@@ -25,28 +25,51 @@ bool _esFestivoNacional(DateTime d) {
     "2025-10-12", "2025-11-01", "2025-12-06", "2025-12-08", "2025-12-25",
     "2026-01-01", "2026-01-06", "2026-04-03", "2026-05-01", "2026-08-15",
     "2026-10-12", "2026-11-01", "2026-12-06", "2026-12-08", "2026-12-25",
+    "2027-01-01", "2027-01-06", "2027-03-26", "2027-05-01", "2027-08-15",
+    "2027-10-12", "2027-11-01", "2027-12-06", "2027-12-08", "2027-12-25",
+    "2028-01-01", "2028-01-06", "2028-04-14", "2028-05-01", "2028-08-15",
+    "2028-10-12", "2028-11-01", "2028-12-06", "2028-12-08", "2028-12-25",
   };
   String k = "${d.year}-${d.month.toString().padLeft(2,'0')}-${d.day.toString().padLeft(2,'0')}";
   return festivos.contains(k);
+}
+
+// Periodos 2.0TD: 1=punta, 2=llano, 3=valle. Fines de semana y festivos
+// nacionales: todo valle.
+int periodoTarifario(DateTime d, int h) {
+  if (d.weekday == DateTime.saturday || d.weekday == DateTime.sunday || esFestivoNacional(d)) return 3;
+  if ((h >= 10 && h < 14) || (h >= 18 && h < 22)) return 1;
+  if ((h >= 8 && h < 10) || (h >= 14 && h < 18) || h >= 22) return 2;
+  return 3;
 }
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   // Sin sincronización automática (decisión del usuario): no hay WorkManager.
   // El usuario pulsa "CONECTAR Y ACTUALIZAR" cuando quiere.
-  final prefs = await SharedPreferences.getInstance();
-  // Migración única: si el NIF/contraseña siguen en SharedPreferences (texto
-  // plano), se mueven al almacenamiento seguro y se borran de ahí.
-  final migEmail = prefs.getString('email');
-  final migPass = prefs.getString('pass');
-  if (migEmail != null || migPass != null) {
-    if (migEmail != null) await _secureStorage.write(key: 'email', value: migEmail);
-    if (migPass != null) await _secureStorage.write(key: 'pass', value: migPass);
-    await prefs.remove('email');
-    await prefs.remove('pass');
+  String savedEmail = '';
+  String savedPass = '';
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    // Migración única: si el NIF/contraseña siguen en SharedPreferences (texto
+    // plano), se mueven al almacenamiento seguro y se borran de ahí.
+    final migEmail = prefs.getString('email');
+    final migPass = prefs.getString('pass');
+    if (migEmail != null || migPass != null) {
+      if (migEmail != null) await _secureStorage.write(key: 'email', value: migEmail);
+      if (migPass != null) await _secureStorage.write(key: 'pass', value: migPass);
+      await prefs.remove('email');
+      await prefs.remove('pass');
+    }
+    savedEmail = await _secureStorage.read(key: 'email') ?? '';
+    savedPass = await _secureStorage.read(key: 'pass') ?? '';
+  } catch (_) {
+    // Keystore ilegible (app clonada a otro móvil, cambio de firma, datos
+    // restaurados): arrancar a la pantalla de login en vez de quedarse en
+    // blanco. Las credenciales habrá que reintroducirlas una vez.
+    savedEmail = '';
+    savedPass = '';
   }
-  final savedEmail = await _secureStorage.read(key: 'email') ?? '';
-  final savedPass = await _secureStorage.read(key: 'pass') ?? '';
   runApp(MaterialApp(debugShowCheckedModeBanner: false, theme: ThemeData(useMaterial3: true, colorSchemeSeed: const Color(0xFF00E5FF)), home: MainOrchestrator(savedEmail: savedEmail, savedPass: savedPass)));
 }
 
@@ -79,37 +102,51 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
   List<Map<String, dynamic>> _topHoras = []; List<Map<String, dynamic>> _desgloseDiario = []; 
   Map<String, List<double>> _horasPorDia = {}; List<double> _promedioPorHora = []; 
   
-  List<Map<String, DateTime>> _ciclosDisponibles = [];
+  final List<Map<String, DateTime>> _ciclosDisponibles = [];
   int _cicloSeleccionadoIndex = 0;
   
   late DateTime _cycleStart; late DateTime _cycleEnd; late DateTime _fetchEnd;
-  Map<String, List<double>> _preciosHistoricos = {}; double _costeExactoFlexi = 0.0;
+  final Map<String, List<double>> _preciosHistoricos = {}; double _costeExactoFlexi = 0.0;
   
-  String _tarifaSeleccionada = 'Octopus Relax';
+  String _tarifaSeleccionada = 'Octopus Relax (tu contrato)';
   int _diasCalculo = 0;
-  final Map<String, Map<String, double>> _tarifasSimulator = { 
-    // Energía todo incluido (peaje + cargos + margen), SIN impuestos.
-    // Flexi: precios publicados por Octopus a 15/07/2026 (0,272/0,191/0,172
-    // con impuestos ÷ 1,2719). OJO: Flexi es INDEXADA y cambia cada mes;
-    // en la factura de junio eran 0,181/0,104/0,089 (mercado más barato).
-    'Octopus Flexi': {'p': 0.214, 'l': 0.150, 'v': 0.135},
-    'Octopus Relax': {'p': kPrecioUnicoKwh, 'l': kPrecioUnicoKwh, 'v': kPrecioUnicoKwh}, 
-    'Oct. 3 Periodos': {'p': 0.162, 'l': 0.114, 'v': 0.076}, 
-    'Iberdrola Noche': {'p': 0.205, 'l': 0.205, 'v': 0.108},
+  // Tablas actualizadas el 15/12/2026 desde las webs oficiales.
+  // Energía todo incluido (peaje + cargos + margen), SIN impuestos.
+  // - Relax (tu contrato): precio de TU factura, no el de captación.
+  // - Relax (nueva) y Octopus 3: octopusenergy.es/precios (15/12/2026).
+  // - Flexi: INDEXADA; el comparador usa el precio horario real de e-SIOS
+  //   y estos valores solo son el respaldo si e-SIOS no responde.
+  // - Iberdrola Online 3P: iberdrola.es, oferta válida hasta 15/12/2026.
+  final Map<String, Map<String, double>> _tarifasSimulator = {
+    'Octopus Relax (tu contrato)': {'p': kPrecioUnicoKwh, 'l': kPrecioUnicoKwh, 'v': kPrecioUnicoKwh},
+    'Octopus Relax (nueva)': {'p': 0.149, 'l': 0.149, 'v': 0.149},
+    'Octopus 3': {'p': 0.158, 'l': 0.149, 'v': 0.144},
+    'Octopus Flexi': {'p': 0.25, 'l': 0.21, 'v': 0.17},
+    'Iberdrola Online 3P': {'p': 0.208952, 'l': 0.153952, 'v': 0.120952},
     'PVPC (e-SIOS real)': {'p': 0.0, 'l': 0.0, 'v': 0.0},
   };
 
   // Potencia (€/kW/día) y otros fijos (€/día). AQUÍ está la trampa del €/kWh:
   // Relax cobra 0,093 en P1 y P2; Flexi 0,076 y 0,002 (mucho más barato).
+  // Potencia dic-2026: Octopus nueva 3,60 €/kW/mes en P1 y P2
+  // (0,118356 €/kW/día); Flexi 2,28/0,06 €/kW/mes + gestión 0,123 €/día;
+  // PVPC 2026 (BOE): 30,817413 €/kW/año P1 y 0,725423 P2.
   final Map<String, Map<String, double>> _terminosFijos = {
-    'Octopus Flexi':      {'potP1': 0.076, 'potP2': 0.002, 'extraDia': 0.169},
-    'Octopus Relax':      {'potP1': 0.093, 'potP2': 0.093, 'extraDia': kBonoSocialDia + kAlquilerContadorDia},
-    'Oct. 3 Periodos':    {'potP1': 0.093, 'potP2': 0.093, 'extraDia': kBonoSocialDia + kAlquilerContadorDia},
-    'Iberdrola Noche':    {'potP1': 0.104, 'potP2': 0.011, 'extraDia': kBonoSocialDia + kAlquilerContadorDia},
-    'PVPC (e-SIOS real)': {'potP1': 0.076, 'potP2': 0.002, 'extraDia': kBonoSocialDia + kAlquilerContadorDia},
+    'Octopus Relax (tu contrato)': {'potP1': kPrecioPotenciaDia, 'potP2': kPrecioPotenciaDia, 'extraDia': kBonoSocialDia + kAlquilerContadorDia},
+    'Octopus Relax (nueva)': {'potP1': 0.118356, 'potP2': 0.118356, 'extraDia': kBonoSocialDia + kAlquilerContadorDia},
+    'Octopus 3':             {'potP1': 0.118356, 'potP2': 0.118356, 'extraDia': kBonoSocialDia + kAlquilerContadorDia},
+    'Octopus Flexi':         {'potP1': 0.074959, 'potP2': 0.001973, 'extraDia': 0.123 + kBonoSocialDia + kAlquilerContadorDia},
+    'Iberdrola Online 3P':   {'potP1': 0.090411, 'potP2': 0.030137, 'extraDia': kBonoSocialDia + kAlquilerContadorDia},
+    'PVPC (e-SIOS real)':    {'potP1': 0.084431, 'potP2': 0.001987, 'extraDia': kBonoSocialDia + kAlquilerContadorDia},
   };
 
   final TextEditingController _deviceCtrl = TextEditingController();
+  final TextEditingController _emailCtrl = TextEditingController();
+  final TextEditingController _passCtrl = TextEditingController();
+  bool _verPass = false;
+  bool _terminalVisible = true;
+  String? _ultimoError; // error visible en pantalla, no solo en la terminal
+  DateTime? _ultimoDato; // ultimo dia con consumo real publicado por Datadis
   List<Map<String, dynamic>> _logsDispositivos = [];
 
 
@@ -125,7 +162,14 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
   void initState() {
     super.initState();
     _email = widget.savedEmail; _pass = widget.savedPass;
+    _emailCtrl.text = _email;
     _loadDeviceLogs(); _calcularFechasCiclo(); _cargarEstadoSincronizacion(); _cargarTarifaGuardada();
+    // Si hay credenciales y cache fresca, mostrar datos al abrir SIN tocar
+    // la red (la decision de no sincronizar automaticamente se respeta:
+    // soloCache nunca descarga).
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _email.isNotEmpty && _pass.isNotEmpty) _conectarAhora(soloCache: true);
+    });
     
     _addLog("eConsumo v$kAppVersion iniciada.");
     // Sin sincronización automática: el usuario decide cuándo conectar
@@ -147,15 +191,6 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
         'Accept': 'application/json',
       };
 
-  // Periodos 2.0TD: 1=punta, 2=llano, 3=valle. Fines de semana y festivos
-  // nacionales: todo valle. (Autonómicos/locales no incluidos: con Relax el
-  // precio es plano y esto es solo estadística y comparador.)
-  int _periodoTarifario(DateTime d, int h) {
-    if (d.weekday == DateTime.saturday || d.weekday == DateTime.sunday || _esFestivoNacional(d)) return 3;
-    if ((h >= 10 && h < 14) || (h >= 18 && h < 22)) return 1;
-    if ((h >= 8 && h < 10) || (h >= 14 && h < 18) || h >= 22) return 2;
-    return 3;
-  }
 
   // Un mes cacheado MIENTRAS estaba en curso queda incompleto (le faltan los
   // últimos días). Al cerrarse el mes no basta con darlo por bueno: hay que
@@ -217,7 +252,9 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
     return out;
   }
 
-  Future<String?> _datadisLogin() async {
+  // Devuelve (token, errorVisible). El error se muestra en pantalla:
+  // antes solo salia en la terminal y la app parecia simplemente "no ir".
+  Future<(String?, String?)> _datadisLogin() async {
     try {
       final r = await http.post(
         Uri.parse('$_kDatadisHost/nikola-auth/tokens/login'),
@@ -225,11 +262,26 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
         body: {'username': _email, 'password': _pass},
       ).timeout(const Duration(seconds: 30));
       final cuerpo = r.body.trim();
-      if (r.statusCode == 200 && cuerpo.startsWith('eyJ')) { _addLog("Datadis: token JWT válido (${cuerpo.length} chars)."); return cuerpo; }
-      if (r.statusCode == 200) { _addLog("Datadis: HTTP 200 pero el cuerpo NO es un JWT → ${cuerpo.substring(0, cuerpo.length > 120 ? 120 : cuerpo.length)}"); return null; }
+      if (r.statusCode == 200 && cuerpo.startsWith('eyJ')) { _addLog("Datadis: token JWT válido (${cuerpo.length} chars)."); return (cuerpo, null); }
       _addLog("Datadis: login HTTP ${r.statusCode} → ${cuerpo.substring(0, cuerpo.length > 160 ? 160 : cuerpo.length)}");
-    } catch (e) { _addLog("Datadis: error de red en login → $e"); }
-    return null;
+      final String c = cuerpo.toLowerCase();
+      if (c.contains('bad credentials')) {
+        return (null, "Datadis rechaza el NIF o la contraseña. Revisa las credenciales (botón de abajo) y no reintentes en racha: Datadis bloquea la cuenta.");
+      }
+      if (c.contains('blocked') || c.contains('bloquead')) {
+        return (null, "Datadis ha bloqueado la cuenta temporalmente por reintentos. Espera unas horas y verifica el acceso en datadis.es.");
+      }
+      if (r.statusCode == 429) {
+        return (null, "Datadis: límite de consultas alcanzado (429). Podrás volver a descargar pasadas 24 h desde la última descarga.");
+      }
+      if (r.statusCode >= 500) {
+        return (null, "Datadis está caído o saturado (HTTP ${r.statusCode}). Tus datos en caché siguen disponibles; prueba más tarde.");
+      }
+      return (null, "Datadis respondió HTTP ${r.statusCode}. Detalle en la terminal inferior.");
+    } catch (e) {
+      _addLog("Datadis: error de red en login → $e");
+      return (null, "Sin conexión con Datadis (red o timeout). Comprueba tu conexión y prueba de nuevo.");
+    }
   }
 
   Future<bool> _datadisSupplies(String token) async {
@@ -336,7 +388,7 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
         for (final e in datos) {
           try {
             final p = e['date'].toString().replaceAll('-', '/').split('/');
-            porMes.putIfAbsent("${p[0]}/${p[1]}", () => []).add(e);
+            porMes.putIfAbsent("${p[0]}/${p[1].padLeft(2, '0')}", () => []).add(e);
           } catch (_) {}
         }
         for (final entry in porMes.entries) {
@@ -345,7 +397,7 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
         }
         _addLog("Datadis: ${datos.length} registros nuevos, cacheados ${porMes.keys.length} mes(es).");
         resultado.addAll(datos);
-        return resultado;
+        return _sinDuplicados(resultado);
       }
       if (r.statusCode == 429) {
         _addLog("Datadis: límite 24h (429) para $pedIni-$pedFin.");
@@ -365,10 +417,23 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
         } catch (_) {}
       }
     }
-    return resultado;
+    return _sinDuplicados(resultado);
   }
 
-  Future<void> _conectarAhora() async {
+  // La ventana de 12 meses incluye meses ya cacheados: sin deduplicar, el
+  // conteo de registros se infla (los totales no, porque se indexa por dia).
+  List<dynamic> _sinDuplicados(List<dynamic> regs) {
+    final Set<String> vistos = {};
+    final List<dynamic> out = [];
+    for (final e in regs) {
+      String clave;
+      try { clave = "${e['date']}|${e['time']}"; } catch (_) { clave = "$e"; }
+      if (vistos.add(clave)) out.add(e);
+    }
+    return out;
+  }
+
+  Future<void> _conectarAhora({bool soloCache = false}) async {
     if (_conectando) return;
     if (_email.isEmpty || _pass.isEmpty) { _addLog("Faltan credenciales de Datadis."); return; }
     setState(() { _conectando = true; _status = "Preparando datos..."; });
@@ -389,10 +454,20 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
     List<dynamic> datos = await _leerCacheMeses(mesesNecesarios) ?? [];
     if (datos.isNotEmpty) {
       _addLog("Datadis: ${datos.length} registros desde caché (sin conexión).");
+    } else if (soloCache) {
+      // Arranque: sin cache fresca no se toca la red; espera al boton.
+      if (mounted) setState(() { _conectando = false; _status = "Pulsa CONECTAR Y ACTUALIZAR"; });
+      return;
     } else {
       // ---- PASO 2: hace falta red ----
       setState(() => _status = "Autenticando en Datadis...");
-      final token = await _datadisLogin();
+      final (token, errorLogin) = await _datadisLogin();
+      if (errorLogin != null) {
+        _ultimoError = errorLogin;
+        final pf = await SharedPreferences.getInstance();
+        await pf.setString('last_sync_error', "${DateTime.now().toIso8601String()}|$errorLogin");
+        if (mounted) setState(() { _lastSyncError = "${DateTime.now().toIso8601String()}|$errorLogin"; });
+      }
       if (token != null) {
         _addLog("Datadis: token obtenido.");
         if (!mounted) return;
@@ -433,6 +508,7 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
 
     if (porDia.isEmpty) {
       _addLog("Datadis: sin datos para este ciclo.");
+      _ultimoError ??= "Datadis no devolvió datos para este ciclo. Si acabas de instalar la app, revisa las credenciales y vuelve a conectar.";
       if (mounted) setState(() { _conectando = false; _status = "Sin datos"; });
       return;
     }
@@ -452,16 +528,21 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
       final horas = porDia[key] ?? List.filled(24, 0.0);
       for (int h = 0; h < 24; h++) {
         plano.add(horas[h] * 1000.0);
-        final per = _periodoTarifario(dt, h);
-        if (per == 1) p += horas[h]; else if (per == 2) l += horas[h]; else v += horas[h];
+        final per = periodoTarifario(dt, h);
+        if (per == 1) { p += horas[h]; } else if (per == 2) { l += horas[h]; } else { v += horas[h]; }
       }
     }
 
-    _diasCalculo = _fetchEnd.difference(_cycleStart).inDays + 1;
+    _ultimoDato = ultimoDato;
+    // En el ciclo actual, potencia y prediccion cuentan hasta el ultimo dia
+    // CON datos (Datadis publica con D-1/D-2), no hasta ayer a ciegas.
+    final DateTime finDatos = (_cicloSeleccionadoIndex == 0 && ultimoDato != null && ultimoDato.isBefore(_fetchEnd)) ? ultimoDato : _fetchEnd;
+    _diasCalculo = finDatos.difference(_cycleStart).inDays + 1;
+    if (_diasCalculo < 1) _diasCalculo = 1;
     if (!mounted) return;
     setState(() {
       _kwhPunta = p; _kwhLlano = l; _kwhValle = v; _kwhTotal = p + l + v;
-      _isLoggedIn = true; _conectando = false; _status = "Datos actualizados";
+      _isLoggedIn = true; _conectando = false; _status = "Datos actualizados"; _ultimoError = null;
       _lastSyncTime = DateTime.now(); _lastSyncError = null;
     });
     final prefs = await SharedPreferences.getInstance();
@@ -491,6 +572,24 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
         label: const Text("CONECTAR Y ACTUALIZAR"),
         style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF00E5FF), foregroundColor: Colors.black87, padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14), textStyle: const TextStyle(fontWeight: FontWeight.bold)),
       ),
+      if (_ultimoError != null) ...[
+        const SizedBox(height: 12),
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(color: Colors.red.shade50, borderRadius: BorderRadius.circular(12), border: Border.all(color: Colors.red.shade200)),
+          child: Row(children: [
+            Icon(Icons.error_outline, color: Colors.red.shade700, size: 20),
+            const SizedBox(width: 8),
+            Expanded(child: Text(_ultimoError!, style: TextStyle(fontSize: 12, color: Colors.red.shade900))),
+          ]),
+        ),
+        const SizedBox(height: 12),
+        OutlinedButton.icon(
+          onPressed: _editarCredenciales,
+          icon: const Icon(Icons.key, size: 18),
+          label: const Text("Cambiar credenciales de Datadis", style: TextStyle(fontSize: 12)),
+        ),
+      ],
       const SizedBox(height: 12),
       // Botón de día de corte también AQUÍ: si el ciclo está mal configurado la
       // conexión falla, y sin este botón no habría forma de arreglarlo.
@@ -509,6 +608,8 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
     _autoRefreshTimer?.cancel();
     _logScrollController.dispose();
     _deviceCtrl.dispose();
+    _emailCtrl.dispose();
+    _passCtrl.dispose();
     super.dispose();
   }
 
@@ -527,7 +628,9 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
     if (!mounted) return;
     setState(() {
       _cups = cups;
-      if (t != null && _tarifasSimulator.containsKey(t)) _tarifaSeleccionada = t;
+      const renombres = {'Octopus Relax': 'Octopus Relax (tu contrato)', 'Oct. 3 Periodos': 'Octopus 3', 'Iberdrola Noche': 'Iberdrola Online 3P'};
+      final String? tNorm = t == null ? null : (renombres[t] ?? t);
+      if (tNorm != null && _tarifasSimulator.containsKey(tNorm)) _tarifaSeleccionada = tNorm;
       if (dc != null && dc >= 1 && dc <= 28) { DIA_CORTE_OCTOPUS = dc; _calcularFechasCiclo(); }
     });
   }
@@ -573,6 +676,8 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
     setState(() {
       _lastSyncTime = ts != null ? DateTime.tryParse(ts) : null;
       _lastSyncError = err;
+      // El ultimo error sigue visible al reabrir, no solo en la sesion que fallo.
+      if (err != null && err.contains('|')) _ultimoError = err.split('|').skip(1).join('|');
       _proximaDescargaMes = tsMes > 0 ? DateTime.fromMillisecondsSinceEpoch(tsMes).add(const Duration(hours: 24)) : null;
     });
   }
@@ -641,11 +746,21 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
     ));
   }
 
+  void _editarCredenciales() {
+    _emailCtrl.text = _email;
+    _passCtrl.clear();
+    setState(() { _email = ''; _isLoggedIn = false; _ultimoError = null; });
+  }
+
   void _cerrarSesion() async { final prefs = await SharedPreferences.getInstance(); await _secureStorage.delete(key: 'email'); await _secureStorage.delete(key: 'pass'); await prefs.remove('last_sync_ts'); await prefs.remove('last_sync_error'); setState(() { _email = ''; _pass = ''; _isLoggedIn = false; _conectando = false; _datadisCups = ''; _datadisDistCode = ''; _kwhTotal = 0.0; _costeEnergia = 0.0; _desgloseDiario.clear(); _horasPorDia.clear(); }); _addLog("Sesión cerrada. Credenciales borradas (la caché de consumos se conserva)."); }
   String _formatDate(DateTime d) => "${d.day.toString().padLeft(2,'0')}-${d.month.toString().padLeft(2,'0')}-${d.year}";
+  // Clave de precios PVPC por fecha completa (antes dd/MM: colisionaba entre anos)
+  String _claveFecha(DateTime d) => "${d.year}-${d.month.toString().padLeft(2,'0')}-${d.day.toString().padLeft(2,'0')}";
+  // Respaldo si e-SIOS no responde (medias dic-2026, PVPC ~0,21 €/kWh)
+  double _precioIndexadoFallback(int periodo) => periodo == 1 ? 0.25 : (periodo == 2 ? 0.21 : 0.17);
   String _formatDateShort(DateTime d) => "${d.day.toString().padLeft(2,'0')}/${d.month.toString().padLeft(2,'0')}";
 
-  void _loadDeviceLogs() async { final prefs = await SharedPreferences.getInstance(); final String? data = prefs.getString('device_logs'); if (data != null) setState(() { _logsDispositivos = List<Map<String, dynamic>>.from(jsonDecode(data)); }); }
+  void _loadDeviceLogs() async { try { final prefs = await SharedPreferences.getInstance(); final String? data = prefs.getString('device_logs'); if (data != null && mounted) setState(() { _logsDispositivos = List<Map<String, dynamic>>.from(jsonDecode(data)); }); } catch (_) {} }
   void _saveDeviceLogs() async { final prefs = await SharedPreferences.getInstance(); await prefs.setString('device_logs', jsonEncode(_logsDispositivos)); }
   void _guardarRegistroAparato() { if (_deviceCtrl.text.isEmpty) { ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Pon nombre al aparato'), backgroundColor: Colors.orange)); return; } setState(() { _logsDispositivos.insert(0, { 'name': _deviceCtrl.text, 'start': DateTime.now().toIso8601String() }); _saveDeviceLogs(); _addLog("Registro: ${_deviceCtrl.text}"); _deviceCtrl.clear(); }); }
   void _exportarDatos() { Clipboard.setData(ClipboardData(text: jsonEncode(_logsDispositivos))); ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Copiado en JSON'), backgroundColor: Colors.green)); }
@@ -660,11 +775,13 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
 
 
   void _recalcularCosteEnergia() { 
-    if (_tarifaSeleccionada == 'PVPC (e-SIOS real)') { 
+    if (_tarifaSeleccionada == 'PVPC (e-SIOS real)' || _tarifaSeleccionada == 'Octopus Flexi') {
+        // Indexadas: coste con precio horario real de e-SIOS.
         setState(() { _costeEnergia = _costeExactoFlexi; }); 
-    } else if (_tarifaSeleccionada == 'Octopus Relax') {
+    } else if (_tarifaSeleccionada.startsWith('Octopus Relax')) {
         // Precio único 24h: el desglose P/L/V se mantiene solo como estadística.
-        setState(() { _costeEnergia = _kwhTotal * kPrecioUnicoKwh; });
+        final double precioUnico = _tarifasSimulator[_tarifaSeleccionada]!['p']!;
+        setState(() { _costeEnergia = _kwhTotal * precioUnico; });
     } else { 
         final precios = _tarifasSimulator[_tarifaSeleccionada]!; 
         setState(() { _costeEnergia = (_kwhPunta * precios['p']!) + (_kwhLlano * precios['l']!) + (_kwhValle * precios['v']!); }); 
@@ -676,7 +793,7 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
   // Potencia + costes regulados según la tarifa activa.
   void _aplicarCostesFijos() {
     if (_diasCalculo <= 0) return;
-    final fijos = _terminosFijos[_tarifaSeleccionada] ?? _terminosFijos['Octopus Relax']!;
+    final fijos = _terminosFijos[_tarifaSeleccionada] ?? _terminosFijos['Octopus Relax (tu contrato)']!;
     setState(() {
       _costePotencia = ((kPotenciaP1 * fijos['potP1']!) + (kPotenciaP2 * fijos['potP2']!)) * _diasCalculo;
       _cuotaOctopus = fijos['extraDia']! * _diasCalculo;
@@ -685,10 +802,10 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
   
   Future<void> _sincronizarWidgetNativo() async { 
       double totalEuros = ((_costeEnergia + _costePotencia) * _impuestoElectrico + _cuotaOctopus) * _iva; 
-      int diasRegistrados = _fetchEnd.difference(_cycleStart).inDays + 1; 
-      int diasTotales = _cycleEnd.difference(_cycleStart).inDays; 
-      double pred = diasRegistrados > 0 ? (totalEuros / diasRegistrados) * diasTotales : 0.0; 
-      
+      int diasRegistrados = _diasCalculo > 0 ? _diasCalculo : (_fetchEnd.difference(_cycleStart).inDays + 1);
+      int diasTotales = _cycleEnd.difference(_cycleStart).inDays;
+      double pred = diasRegistrados > 0 ? (totalEuros / diasRegistrados) * diasTotales : 0.0;
+
       const String textoWidget = "";
 
       // Últimos 7 días reales (no futuros) para la gráfica del widget: "dd/MM|kwh;dd/MM|kwh;..."
@@ -718,16 +835,17 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
         bool isFuture = diaActual.isAfter(_fetchEnd) || diaActual.isAfter(DateTime.now().subtract(const Duration(days: 1)));
         for (int h = 0; h < 24; h++) { 
             int idx = (d * 24) + h; double consumoH = 0.0; 
-            if (!isFuture && idx < horas.length) { 
-                consumoH = (double.tryParse(horas[idx].toString()) ?? 0.0) / 1000.0; sumByHour[h] += consumoH; 
-                double precioAplicar = 0.10;
-                if (_preciosHistoricos.containsKey(fechaStr) && h < _preciosHistoricos[fechaStr]!.length) { 
-                    precioAplicar = _preciosHistoricos[fechaStr]![h]; 
-                } else { 
-                    if (h >= 10 && h < 14 || h >= 18 && h < 22) precioAplicar = 0.18; else if (h >= 8 && h < 10 || h >= 14 && h < 18 || h >= 22 && h <= 23) precioAplicar = 0.13; else precioAplicar = 0.08; 
+            if (!isFuture && idx < horas.length) {
+                consumoH = (double.tryParse(horas[idx].toString()) ?? 0.0) / 1000.0; sumByHour[h] += consumoH;
+                final String clavePrecios = _claveFecha(diaActual);
+                double precioAplicar;
+                if (_preciosHistoricos.containsKey(clavePrecios) && h < _preciosHistoricos[clavePrecios]!.length) {
+                    precioAplicar = _preciosHistoricos[clavePrecios]![h];
+                } else {
+                    precioAplicar = _precioIndexadoFallback(periodoTarifario(diaActual, h));
                 }
                 costeFlexiTemp += (consumoH * precioAplicar);
-            } 
+            }
             kwhDia += consumoH; horasDeEsteDia.add(consumoH); 
         } 
         tempDiario.add({'fecha': fechaStr, 'kwh': kwhDia, 'isFuture': isFuture, 'diaIndex': d}); tempHorasPorDia[fechaStr] = horasDeEsteDia; 
@@ -756,13 +874,16 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
           dia = DateTime(y, int.parse(p[1]), int.parse(p[0]));
         } catch (_) {}
         for (int h = 0; h < horas.length; h++) {
-          final per = dia != null ? _periodoTarifario(dia, h) : 2;
+          final per = dia != null ? periodoTarifario(dia, h) : 2;
           double precio;
-          if (nombreTarifa == 'PVPC (e-SIOS real)') {
-            if (_preciosHistoricos.containsKey(fecha) && h < _preciosHistoricos[fecha]!.length) {
-              precio = _preciosHistoricos[fecha]![h];
+          if (nombreTarifa == 'PVPC (e-SIOS real)' || nombreTarifa == 'Octopus Flexi') {
+            // Indexadas: precio horario real de e-SIOS (Flexi suma su gestion
+            // en el termino fijo; la energia es aprox. la del PVPC).
+            final String? clavePrecios = dia != null ? _claveFecha(dia) : null;
+            if (clavePrecios != null && _preciosHistoricos.containsKey(clavePrecios) && h < _preciosHistoricos[clavePrecios]!.length) {
+              precio = _preciosHistoricos[clavePrecios]![h];
             } else {
-              precio = per == 1 ? 0.18 : (per == 2 ? 0.13 : 0.08);
+              precio = _precioIndexadoFallback(per);
             }
           } else {
             final pr = _tarifasSimulator[nombreTarifa]!;
@@ -780,18 +901,62 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
   }
 
   Future<void> _descargarPrecioDia(DateTime date) async {
-      String sDate = "${date.year}-${date.month.toString().padLeft(2,'0')}-${date.day.toString().padLeft(2,'0')}"; String fechaKey = "${date.day.toString().padLeft(2,'0')}/${date.month.toString().padLeft(2,'0')}";
-      try { final res = await http.get(Uri.parse("https://api.esios.ree.es/archives/70/download?date=$sDate")); if (res.statusCode == 200) { final j = jsonDecode(res.body); List<dynamic> precios = j['PVPC']; if (precios != null && precios.length >= 24) { _preciosHistoricos[fechaKey] = precios.map((p) { return double.parse(p['PCB'].toString().replaceAll(',', '.')) / 1000.0; }).toList().sublist(0, 24); return; } } } catch(e) {}
+      final String clave = _claveFecha(date);
+      if (_preciosHistoricos.containsKey(clave)) return;
+      final prefs = await SharedPreferences.getInstance();
+      final String? cacheado = prefs.getString('pvpc_$clave');
+      if (cacheado != null) {
+        try {
+          _preciosHistoricos[clave] = (jsonDecode(cacheado) as List<dynamic>).map((e) => (e as num).toDouble()).toList();
+          return;
+        } catch (_) {}
+      }
+      try {
+        final res = await http.get(Uri.parse("https://api.esios.ree.es/archives/70/download?date=$clave"))
+            .timeout(const Duration(seconds: 15));
+        if (res.statusCode != 200) return;
+        final j = jsonDecode(res.body);
+        final List<dynamic> precios = (j['PVPC'] as List<dynamic>?) ?? [];
+        if (precios.length < 23) return;
+        // Dias de cambio de hora: 23 o 25 precios. Se indexa por la hora de
+        // inicio de cada tramo ("Hora": "00-01") y se promedia la duplicada.
+        final List<double> sumas = List.filled(24, 0.0);
+        final List<int> cuentas = List.filled(24, 0);
+        for (int i = 0; i < precios.length; i++) {
+          final p = precios[i];
+          int hora = i;
+          try { hora = int.parse(p['Hora'].toString().split('-')[0]); } catch (_) {}
+          if (hora < 0 || hora > 23) continue;
+          sumas[hora] += double.parse(p['PCB'].toString().replaceAll(',', '.')) / 1000.0;
+          cuentas[hora]++;
+        }
+        final List<double> dia = List.generate(24, (h) => cuentas[h] > 0 ? sumas[h] / cuentas[h] : -1.0);
+        // Hora ausente (salto de primavera): hereda la anterior disponible.
+        double ultimo = dia.firstWhere((v) => v >= 0, orElse: () => 0.15);
+        for (int h = 0; h < 24; h++) { if (dia[h] < 0) { dia[h] = ultimo; } else { ultimo = dia[h]; } }
+        _preciosHistoricos[clave] = dia;
+        // Cache permanente solo para dias ya cerrados (hoy/manana pueden
+        // publicarse tarde; no congelar una respuesta parcial).
+        final DateTime hoy = DateTime.now();
+        if (date.isBefore(DateTime(hoy.year, hoy.month, hoy.day))) {
+          await prefs.setString('pvpc_$clave', jsonEncode(dia));
+        }
+      } catch (e) { _addLog("E-SIOS $clave: $e"); }
   }
 
   // Descarga los precios PVPC de e-SIOS del ciclo (para la tarifa indexada).
   Future<void> _descargarHistoricoPrecios() async {
     String start = _formatDate(_cycleStart); String end = _formatDate(_fetchEnd);
     _addLog("Descargando E-SIOS ($start al $end)...");
-    List<Future<void>> tareas = []; DateTime dCursor = _cycleStart; DateTime today = DateTime.now();
+    final List<DateTime> dias = []; DateTime dCursor = _cycleStart; DateTime today = DateTime.now();
     DateTime fetchLimit = _fetchEnd; if (fetchLimit.isAfter(today)) fetchLimit = today;
-    while (dCursor.isBefore(fetchLimit) || _formatDate(dCursor) == _formatDate(fetchLimit)) { tareas.add(_descargarPrecioDia(dCursor)); dCursor = dCursor.add(const Duration(days: 1)); }
-    await Future.wait(tareas); _addLog("Histórico E-SIOS OK.");
+    while (!dCursor.isAfter(fetchLimit)) { dias.add(dCursor); dCursor = dCursor.add(const Duration(days: 1)); }
+    // En tandas de 6: antes eran ~30 peticiones simultaneas sin timeout y
+    // una sola colgada dejaba la app esperando para siempre.
+    for (int i = 0; i < dias.length; i += 6) {
+      await Future.wait(dias.skip(i).take(6).map(_descargarPrecioDia));
+    }
+    _addLog("Histórico E-SIOS OK (${_preciosHistoricos.length} días con precios).");
   }
 
   // Punto de entrada único: ahora todo viene de Datadis.
@@ -808,7 +973,7 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
                  "------------------------------\n"
                  "1. EL VEHICULO\n"
                  "- Modelo: Leapmotor B10\n"
-                 "- Bateria: 67.2 kWh\n"
+                 "- Bateria: 67,1 kWh\n"
                  "- Cargador: Raedian Neo 4G\n\n"
                  "2. LA INSTALACION (I-DE)\n"
                  "- P. Dia (P1/P2): 4.4 kW\n"
@@ -816,8 +981,8 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
                  "- Max. Boletin: 5.75 kW (25A)\n"
                  "- Inversion Subida: 105.00 EUR\n\n"
                  "3. CONTRATO DE LUZ\n"
-                 "- Tarifa: Octopus Flexi\n"
-                 "- Tipo: Indexada (OMIE)\n\n"
+                 "- Tarifa: Octopus Relax (tu contrato)\n"
+                 "- Tipo: Precio fijo 24h\n\n"
                  "4. ESTRATEGIA DE CARGA\n"
                  "- Horario: 00:00h a 08:00h\n"
                  "- Potencia: Max. 5.5 kW\n"
@@ -844,45 +1009,36 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
       double maxKwh = 0.001;
       for (var dia in _desgloseDiario) { if(dia['isFuture'] == false && dia['kwh'] > maxKwh) maxKwh = dia['kwh']; }
 
-      String cabecera = _tarifaSeleccionada == 'Octopus Relax' ? "OCTOPUS RELAX v36 (precio fijo 24h)" : "OCTOPUS FLEXI v36";
+      String cabecera = "eConsumo v$kAppVersion · $_tarifaSeleccionada";
       String t = "        $cabecera   \n------------------------------\nCiclo: ${_formatDate(_cycleStart)} a ${_formatDate(_cycleEnd)}\nDatos hasta: ${_formatDateShort(_fetchEnd)}\n------------------------------\n\n";
       
-      double totalEurosCiclo = 0;
-      double totalKwhCiclo = 0;
 
       for (var dia in _desgloseDiario) {
           if(dia['isFuture'] == false) {
               DateTime d = _cycleStart.add(Duration(days: dia['diaIndex']));
-              bool v = d.weekday == DateTime.saturday || d.weekday == DateTime.sunday || _esFestivoNacional(d);
+              bool v = d.weekday == DateTime.saturday || d.weekday == DateTime.sunday || esFestivoNacional(d);
               String tramo = v ? "V" : "P"; 
 
               double costeDia = 0.0;
               List<double> horasDia = _horasPorDia[dia['fecha']] ?? List.filled(24, 0.0);
               
-              if (_tarifaSeleccionada == 'PVPC (e-SIOS real)') {
-                for (int h = 0; h < 24; h++) {
-                    double precioAplicar = 0.10;
-                    if (_preciosHistoricos.containsKey(dia['fecha']) && h < _preciosHistoricos[dia['fecha']]!.length) {
-                        precioAplicar = _preciosHistoricos[dia['fecha']]![h];
-                    } else {
-                        if (h >= 10 && h < 14 || h >= 18 && h < 22) precioAplicar = 0.18;
-                        else if (h >= 8 && h < 10 || h >= 14 && h < 18 || h >= 22 && h <= 23) precioAplicar = 0.13;
-                        else precioAplicar = 0.08;
-                    }
-                    costeDia += (horasDia[h] * precioAplicar);
-                }
-              } else {
-                  final precios = _tarifasSimulator[_tarifaSeleccionada]!;
-                  for (int h = 0; h < 24; h++) {
-                      double precioAplicar = precios['v']!;
-                      if (h >= 8 && h < 10 || h >= 14 && h < 18 || h >= 22 && h <= 23) precioAplicar = precios['l']!;
-                      else if (h >= 10 && h < 14 || h >= 18 && h < 22) precioAplicar = precios['p']!;
-                      costeDia += (horasDia[h] * precioAplicar);
+              // Periodo real 2.0TD: antes el ticket ignoraba fines de semana
+              // y festivos (todo valle) y el coste por dia salia mal.
+              final bool indexada = _tarifaSeleccionada == 'PVPC (e-SIOS real)' || _tarifaSeleccionada == 'Octopus Flexi';
+              final String clavePrecios = _claveFecha(d);
+              for (int h = 0; h < 24; h++) {
+                  final int per = periodoTarifario(d, h);
+                  double precioAplicar;
+                  if (indexada) {
+                      precioAplicar = (_preciosHistoricos.containsKey(clavePrecios) && h < _preciosHistoricos[clavePrecios]!.length)
+                          ? _preciosHistoricos[clavePrecios]![h]
+                          : _precioIndexadoFallback(per);
+                  } else {
+                      final precios = _tarifasSimulator[_tarifaSeleccionada]!;
+                      precioAplicar = per == 1 ? precios['p']! : (per == 2 ? precios['l']! : precios['v']!);
                   }
+                  costeDia += (horasDia[h] * precioAplicar);
               }
-
-              totalEurosCiclo += costeDia;
-              totalKwhCiclo += dia['kwh'];
 
               int barLength = maxKwh > 0 ? ((dia['kwh'] / maxKwh) * 8).round() : 0;
               String bar = List.filled(barLength, '█').join('').padRight(8, ' ');
@@ -910,12 +1066,13 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
   void _configurarFranjaHoraria(String fecha, int diaIndex) { double minH = 0; double maxH = 24; showDialog(context: context, builder: (ctx) => StatefulBuilder(builder: (context, setStateSB) => AlertDialog(backgroundColor: Colors.white, title: Text("Filtrar horas: $fecha", style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)), content: Column(mainAxisSize: MainAxisSize.min, children: [Text("Desde las ${minH.toInt()}:00 hasta las ${maxH.toInt()}:00", style: const TextStyle(color: Colors.blueGrey, fontWeight: FontWeight.bold)), const SizedBox(height: 10), RangeSlider(values: RangeValues(minH, maxH), min: 0, max: 24, divisions: 24, activeColor: const Color(0xFF00E5FF), labels: RangeLabels("${minH.toInt()}:00", "${maxH.toInt()}:00"), onChanged: (v) { setStateSB((){ minH = v.start; maxH = v.end; }); })]), actions: [TextButton(onPressed: ()=>Navigator.pop(ctx), child: const Text("CANCELAR", style: TextStyle(color: Colors.grey))), ElevatedButton(style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF00E5FF), foregroundColor: Colors.black87), onPressed: (){ Navigator.pop(ctx); _mostrarTicket24hGenerado(fecha, diaIndex, minH.toInt(), maxH.toInt()); }, child: const Text("PREPARAR TICKET", style: TextStyle(fontWeight: FontWeight.bold)))]))); }
 
   void _mostrarTicket24hGenerado(String fecha, int diaIndex, int startH, int endH) {
-    List<double> horas = _horasPorDia[fecha] ?? []; String cabeceraH = _tarifaSeleccionada == 'Octopus Relax' ? "OCTOPUS RELAX v36" : "OCTOPUS FLEXI v36"; String t = "        $cabeceraH   \n------------------------------\nDesglose $fecha\nFranja: $startH:00 a $endH:00\n------------------------------\n\n"; double totalKwh = 0; double totalEurosFranja = 0; double maxKwh = 0; for(var h in horas) if(h > maxKwh) maxKwh = h;
+    List<double> horas = _horasPorDia[fecha] ?? []; String cabeceraH = "eConsumo v$kAppVersion · $_tarifaSeleccionada"; final DateTime fechaReal = _cycleStart.add(Duration(days: diaIndex)); final String clavePrecios = _claveFecha(fechaReal); String t = "        $cabeceraH   \n------------------------------\nDesglose $fecha\nFranja: $startH:00 a $endH:00\n------------------------------\n\n"; double totalKwh = 0; double totalEurosFranja = 0; double maxKwh = 0; for(var h in horas) if(h > maxKwh) maxKwh = h;
     for(int i = startH; i < endH; i++) {
        if (i < horas.length) {
          double costeHora = 0.0; String tramo = "V";
-         if (_tarifaSeleccionada == 'PVPC (e-SIOS real)') { double p = 0.10; if (_preciosHistoricos.containsKey(fecha) && i < _preciosHistoricos[fecha]!.length) { p = _preciosHistoricos[fecha]![i]; } else { if (i >= 10 && i < 14 || i >= 18 && i < 22) p = 0.18; else if (i >= 8 && i < 10 || i >= 14 && i < 18 || i >= 22 && i <= 23) p = 0.13; else p = 0.08; } costeHora = horas[i] * p; if (i >= 8 && i < 10 || i >= 14 && i < 18 || i >= 22 && i <= 23) { tramo = "L"; } else if (i >= 10 && i < 14 || i >= 18 && i < 22) { tramo = "P"; }
-         } else { final precios = _tarifasSimulator[_tarifaSeleccionada]!; double precioAplicar = precios['v']!; if (i >= 8 && i < 10 || i >= 14 && i < 18 || i >= 22 && i <= 23) { precioAplicar = precios['l']!; tramo = "L"; } else if (i >= 10 && i < 14 || i >= 18 && i < 22) { precioAplicar = precios['p']!; tramo = "P"; } costeHora = horas[i] * precioAplicar; }
+         final int per = periodoTarifario(fechaReal, i); tramo = per == 1 ? "P" : (per == 2 ? "L" : "V");
+         if (_tarifaSeleccionada == 'PVPC (e-SIOS real)' || _tarifaSeleccionada == 'Octopus Flexi') { double p = (_preciosHistoricos.containsKey(clavePrecios) && i < _preciosHistoricos[clavePrecios]!.length) ? _preciosHistoricos[clavePrecios]![i] : _precioIndexadoFallback(per); costeHora = horas[i] * p;
+         } else { final precios = _tarifasSimulator[_tarifaSeleccionada]!; double precioAplicar = per == 1 ? precios['p']! : (per == 2 ? precios['l']! : precios['v']!); costeHora = horas[i] * precioAplicar; }
          int barLength = maxKwh > 0 ? ((horas[i] / maxKwh) * 8).round() : 0; String bar = List.filled(barLength, '█').join('').padRight(8, ' '); t += "${i.toString().padLeft(2,'0')}h-[$tramo]-$bar-${horas[i].toStringAsFixed(2)}kWh|${costeHora.toStringAsFixed(3)}€\n"; totalKwh += horas[i]; totalEurosFranja += costeHora;
        }
     }
@@ -925,7 +1082,7 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
   Future<void> _generarTicketPreciosHoy() async {
     DateTime targetDate = DateTime.now(); bool isTomorrow = false;
     if (targetDate.hour > 20 || (targetDate.hour == 20 && targetDate.minute >= 30)) { targetDate = targetDate.add(const Duration(days: 1)); isTomorrow = true; }
-    String fechaKey = "${targetDate.day.toString().padLeft(2,'0')}/${targetDate.month.toString().padLeft(2,'0')}"; _addLog("Generando Ticket Precios...");
+    String fechaKey = _claveFecha(targetDate); _addLog("Generando Ticket Precios...");
     try {
       List<double> preciosHoy = _preciosHistoricos[fechaKey] ?? [];
       if (preciosHoy.isEmpty) { await _descargarPrecioDia(targetDate); preciosHoy = _preciosHistoricos[fechaKey] ?? []; }
@@ -935,7 +1092,7 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
       for (int i=0; i<preciosHoy.length; i++) { double p = preciosHoy[i]; String tramo = "V"; if (i >= 8 && i < 10 || i >= 14 && i < 18 || i >= 22 && i <= 23) { tramo = "L"; } else if (i >= 10 && i < 14 || i >= 18 && i < 22) { tramo = "P"; } String indicator = ""; if (p == minPrecio) indicator = " [MIN]"; if (p == maxPrecio) indicator = " [MAX]"; t += "${i.toString().padLeft(2,'0')}h-[$tramo]........${p.toStringAsFixed(4)} €$indicator\n"; }
       t += "\n------------------------------\nMás barato: ${minPrecio.toStringAsFixed(4)} €\nMás caro:   ${maxPrecio.toStringAsFixed(4)} €\n------------------------------\n💡 INFO MERCADO (OMIE):\nLa subasta de energía se realiza\na las 12:00h todos los días.\nA las 20:30h, E-SIOS suma los\npeajes de acceso y publica los\nprecios definitivos para mañana.\n------------------------------\n\n";
       _lanzarDialogoImpresion(t, isTomorrow ? "Precios de Mañana" : "Precios de Hoy");
-    } catch(e) { ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Error obteniendo precios.'))); _addLog("Error Tickets: $e"); }
+    } catch(e) { if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Error obteniendo precios.'))); _addLog("Error Tickets: $e"); }
   }
 
 
@@ -1000,7 +1157,9 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
       body: Column(
         children: [
           Expanded(
-            child: _email.isEmpty ? _pantallaLoginNatva()
+            // En pantallas anchas (Fold abierto, tablet) el contenido no se
+            // estira de borde a borde: columna centrada de 760 dp maximo.
+            child: Center(child: SizedBox(width: MediaQuery.of(context).size.width > 760 ? 760 : double.infinity, child: _email.isEmpty ? _pantallaLoginNatva()
                 : (!_isLoggedIn && !_conectando) ? _pantallaConectar()
                 : (!_isLoggedIn) ? Center(child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [const CircularProgressIndicator(color: Color(0xFF00E5FF)), const SizedBox(height: 24), Text(_status, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold))]))
                 : RefreshIndicator(onRefresh: _forzarRefrescoCompleto, color: const Color(0xFF00E5FF), child: ListView(padding: const EdgeInsets.all(16), children: [ 
@@ -1049,9 +1208,9 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
 
                     const Text("  HERRAMIENTAS DE ANÁLISIS", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.blueGrey, fontSize: 12, letterSpacing: 1.2)), const SizedBox(height: 8),
                     _tarjetaLogsAparatos(), const SizedBox(height: 16),
-                  ])),
+                  ])))),
           ),
-          Container(height: 120, width: double.infinity, color: Colors.black, padding: const EdgeInsets.all(8), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [const Text("> TERMINAL SNIFFER", style: TextStyle(color: Colors.greenAccent, fontSize: 10, fontWeight: FontWeight.bold)), IconButton(icon: const Icon(Icons.copy, color: Colors.white, size: 20), onPressed: _copiarLog)]), Expanded(child: ListView.builder(controller: _logScrollController, itemCount: _logs.length, itemBuilder: (c, i) => Text(_logs[i], style: TextStyle(color: _logs[i].contains("Error") || _logs[i].contains("Fallo") || _logs[i].contains("WU1") ? Colors.redAccent : Colors.white70, fontSize: 10, fontFamily: 'monospace'))))]))
+          Container(height: _terminalVisible ? 120 : 40, width: double.infinity, color: Colors.black, padding: const EdgeInsets.symmetric(horizontal: 8), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [const Text("> TERMINAL SNIFFER", style: TextStyle(color: Colors.greenAccent, fontSize: 10, fontWeight: FontWeight.bold)), Row(mainAxisSize: MainAxisSize.min, children: [IconButton(icon: const Icon(Icons.copy, color: Colors.white, size: 20), tooltip: "Copiar terminal", onPressed: _copiarLog), IconButton(icon: Icon(_terminalVisible ? Icons.expand_more : Icons.expand_less, color: Colors.white, size: 20), tooltip: _terminalVisible ? "Plegar terminal" : "Desplegar terminal", onPressed: () => setState(() => _terminalVisible = !_terminalVisible))])]), if (_terminalVisible) Expanded(child: ListView.builder(controller: _logScrollController, itemCount: _logs.length, itemBuilder: (c, i) => Text(_logs[i], style: TextStyle(color: _logs[i].contains("Error") || _logs[i].contains("Fallo") || _logs[i].contains("WU1") ? Colors.redAccent : Colors.white70, fontSize: 10, fontFamily: 'monospace'))))]))
         ],
       ),
     );
@@ -1071,6 +1230,7 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
     } else {
       texto = "Datos descargados hace ${diff.inDays} días.";
     }
+    if (_ultimoDato != null) texto += " Consumo publicado hasta el ${_ultimoDato!.day}/${_ultimoDato!.month}.";
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(color: stale ? Colors.red.shade50 : Colors.green.shade50, borderRadius: BorderRadius.circular(12), border: Border.all(color: stale ? Colors.red.shade200 : Colors.green.shade200)),
@@ -1106,7 +1266,7 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
     double masBarata = entradas.first.value;
     return Container(
       padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20), boxShadow: [BoxShadow(color: Colors.grey.withOpacity(0.1), blurRadius: 10)]),
+      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20), boxShadow: [BoxShadow(color: Colors.grey.withValues(alpha: 0.1), blurRadius: 10)]),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Row(children: const [Icon(Icons.compare_arrows, size: 16, color: Colors.blueGrey), SizedBox(width: 8), Text("COMPARADOR DE TARIFAS (ESTE CICLO)", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.blueGrey, fontSize: 12))]),
         const Divider(),
@@ -1122,7 +1282,7 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
           ]),
         ),
         const SizedBox(height: 4),
-        const Text("Factura completa: energía + potencia + fijos + impuestos, con tu consumo horario real.", style: TextStyle(fontSize: 10, color: Colors.grey, fontStyle: FontStyle.italic)),
+        const Text("Factura completa: energía + potencia + fijos + impuestos, con tu consumo horario real. Tablas de tarifas actualizadas el 15/12/2026 desde las webs oficiales; Flexi y PVPC con precio horario real de e-SIOS.", style: TextStyle(fontSize: 10, color: Colors.grey, fontStyle: FontStyle.italic)),
       ]),
     );
   }
@@ -1132,44 +1292,62 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
   // comparador.cnmc.gob.es (subir fichero de consumos). Se guarda en Descargas.
   Future<void> _exportarCsvCNMC() async {
     _addLog("CSV CNMC: iniciando exportación...");
-    if (_horasPorDia.isEmpty) {
-      _addLog("CSV CNMC: sin datos horarios. Conecta primero.");
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('No hay datos horarios cargados. Conecta y actualiza primero.'), backgroundColor: Colors.orange));
-      return;
-    }
     if (_cups.isEmpty) {
       _addLog("CSV CNMC: falta CUPS, solicitando...");
       await _pedirCups();
       if (_cups.isEmpty) { _addLog("CSV CNMC: cancelado (sin CUPS)."); return; }
     }
     try {
-      // Las claves de _horasPorDia son "dd/MM" (sin año): reconstruimos la fecha
-      // completa usando el año del ciclo (cuidando ciclos que cruzan de diciembre a enero).
-      DateTime fechaCompleta(String ddMM) {
-        final p = ddMM.split('/');
-        final d = int.parse(p[0]); final m = int.parse(p[1]);
-        int y = _cycleStart.year;
-        if (m < _cycleStart.month) y = _cycleStart.year + 1; // ciclo cruza de año
-        return DateTime(y, m, d);
+      // Todos los meses cacheados (hasta 12+), no solo el ciclo en pantalla:
+      // el comparador CNMC rinde con el historico completo. Sin dias futuros
+      // ni parciales de hoy, y deduplicado por fecha+hora.
+      final prefs = await SharedPreferences.getInstance();
+      final DateTime hoy = DateTime.now();
+      final DateTime corte = DateTime(hoy.year, hoy.month, hoy.day);
+      final Map<String, List<double>> porDia = {};
+      for (final k in prefs.getKeys().where((k) => k.startsWith('cache_mes_') && !k.startsWith('cache_mes_ts_'))) {
+        final String? cached = prefs.getString(k);
+        if (cached == null) continue;
+        List<dynamic> regs;
+        try { regs = jsonDecode(cached) as List<dynamic>; } catch (_) { continue; }
+        for (final e in regs) {
+          try {
+            final p = e['date'].toString().replaceAll('-', '/').split('/');
+            if (p.length != 3) continue;
+            final dt = DateTime(int.parse(p[0]), int.parse(p[1]), int.parse(p[2]));
+            if (!dt.isBefore(corte)) continue;
+            final int hh = int.tryParse(e['time'].toString().split(':')[0]) ?? 0;
+            final int idx = hh >= 1 ? hh - 1 : 0;
+            if (idx < 0 || idx > 23) continue;
+            final String clave = _claveFecha(dt);
+            porDia.putIfAbsent(clave, () => List.filled(24, 0.0));
+            porDia[clave]![idx] = double.tryParse(e['consumptionKWh'].toString()) ?? 0.0;
+          } catch (_) {}
+        }
       }
-      final fechas = _horasPorDia.keys.toList()..sort((a, b) => fechaCompleta(a).compareTo(fechaCompleta(b)));
+      if (porDia.isEmpty) {
+        _addLog("CSV CNMC: sin datos en caché. Conecta primero.");
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('No hay datos en caché. Conecta y actualiza primero.'), backgroundColor: Colors.orange));
+        return;
+      }
+      final List<String> fechas = porDia.keys.toList()..sort();
       final buffer = StringBuffer("CUPS;Fecha;Hora;Consumo;Metodo_obtencion\n");
       int filas = 0;
-      for (final fecha in fechas) {
-        final fc = fechaCompleta(fecha);
-        final fechaCsv = "${fc.day.toString().padLeft(2, '0')}/${fc.month.toString().padLeft(2, '0')}/${fc.year}";
-        final horas = _horasPorDia[fecha]!;
-        for (int h = 0; h < horas.length; h++) {
+      for (final clave in fechas) {
+        final p = clave.split('-');
+        final String fechaCsv = "${p[2]}/${p[1]}/${p[0]}";
+        final List<double> horas = porDia[clave]!;
+        for (int h = 0; h < 24; h++) {
           buffer.writeln("$_cups;$fechaCsv;${h + 1};${horas[h].toStringAsFixed(3).replaceAll('.', ',')};R");
           filas++;
         }
       }
-      _addLog("CSV CNMC: ${fechas.length} días, $filas filas generadas.");
-      final nombre = "consumos_econsumo_${DateTime.now().millisecondsSinceEpoch}.csv";
-      final res = await const MethodChannel('widget_channel').invokeMethod('saveCsv', {'filename': nombre, 'content': buffer.toString()});
+      _addLog("CSV CNMC: ${fechas.length} días (${fechas.first} a ${fechas.last}), $filas filas.");
+      final nombre = "consumos_econsumo_${_claveFecha(DateTime.now())}.csv";
+      await const MethodChannel('widget_channel').invokeMethod('saveCsv', {'filename': nombre, 'content': buffer.toString()});
       _addLog("CSV CNMC: guardado en Descargas → $nombre");
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('CSV guardado en Descargas: $nombre'), backgroundColor: Colors.green, duration: const Duration(seconds: 5)));
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('CSV guardado en Descargas: $nombre (${fechas.length} días)'), backgroundColor: Colors.green, duration: const Duration(seconds: 5)));
     } catch (e) {
       _addLog("CSV CNMC: ERROR → $e");
       if (!mounted) return;
@@ -1207,7 +1385,7 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
   Widget _tarjetaCNMC() {
     return Container(
       padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20), boxShadow: [BoxShadow(color: Colors.grey.withOpacity(0.1), blurRadius: 10)]),
+      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20), boxShadow: [BoxShadow(color: Colors.grey.withValues(alpha: 0.1), blurRadius: 10)]),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Row(children: [ const Icon(Icons.account_balance, size: 16, color: Colors.blueGrey), const SizedBox(width: 8), const Text("COMPARADOR OFICIAL CNMC", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.blueGrey, fontSize: 12)), const Spacer(), IconButton(icon: const Icon(Icons.badge_outlined, size: 18, color: Colors.blueGrey), tooltip: _cups.isEmpty ? "Configurar CUPS" : "CUPS: ${_cups.length > 8 ? _cups.substring(0, 8) : _cups}...", onPressed: _pedirCups) ]),
         const Divider(),
@@ -1222,14 +1400,47 @@ class _MainOrchestratorState extends State<MainOrchestrator> {
     );
   }
 
-  Widget _pantallaLoginNatva() { final eCtrl = TextEditingController(text: _email); final pCtrl = TextEditingController(text: _pass);  return Center(child: SingleChildScrollView(child: Padding(padding: const EdgeInsets.all(24.0), child: Card(shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)), child: Padding(padding: const EdgeInsets.all(24.0), child: Column(mainAxisSize: MainAxisSize.min, children: [const Icon(Icons.electric_car, size: 60, color: Color(0xFF00E5FF)), const SizedBox(height: 16), const Text("eConsumo EV Connect", style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)), const SizedBox(height: 8), const Text("Datos vía Datadis (API oficial de las distribuidoras)", style: TextStyle(fontSize: 11, color: Colors.grey), textAlign: TextAlign.center), const SizedBox(height: 24), TextField(controller: eCtrl, decoration: const InputDecoration(labelText: "NIF (usuario Datadis)", border: OutlineInputBorder(), prefixIcon: Icon(Icons.badge))), const SizedBox(height: 16), TextField(controller: pCtrl, obscureText: true, decoration: const InputDecoration(labelText: "Contraseña de Datadis", border: OutlineInputBorder(), prefixIcon: Icon(Icons.lock))), const SizedBox(height: 24), SizedBox(width: double.infinity, child: ElevatedButton(onPressed: () async { await _secureStorage.write(key: 'email', value: eCtrl.text.trim().toUpperCase()); await _secureStorage.write(key: 'pass', value: pCtrl.text); setState(() { _email = eCtrl.text.trim().toUpperCase(); _pass = pCtrl.text; _status = "Conectando..."; }); _conectarAhora(); }, style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF00E5FF), foregroundColor: Colors.black87, padding: const EdgeInsets.symmetric(vertical: 16)), child: const Text("CONECTAR", style: TextStyle(fontWeight: FontWeight.bold))))])))))); }
-  Widget _tarjetaDesglose() => Container(padding: const EdgeInsets.all(16), decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20), boxShadow: [BoxShadow(color: Colors.grey.withOpacity(0.1), blurRadius: 10)]), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [const Text("TICKET DE COMPRA", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.blueGrey, fontSize: 12)), const Divider(), _filaDesglose("Energía Consumida", _costeEnergia, true), Padding(padding: const EdgeInsets.only(left: 16, bottom: 8), child: Row(children: [Text("${_kwhTotal.toStringAsFixed(1)} kWh procesados", style: const TextStyle(color: Colors.grey, fontSize: 11))])), _filaDesglose("Potencia Fija", _costePotencia, false), _filaDesglose("Gestión y Extras", _cuotaOctopus, false), const Divider(), _filaDesglose("Impuestos (IVA + IE)", (((_costeEnergia + _costePotencia) * _impuestoElectrico + _cuotaOctopus) * _iva) - (_costeEnergia + _costePotencia + _cuotaOctopus), false)]));
+  Widget _pantallaLoginNatva() {
+    return Center(child: SingleChildScrollView(child: Padding(padding: const EdgeInsets.all(24.0), child: Card(shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)), child: Padding(padding: const EdgeInsets.all(24.0), child: Column(mainAxisSize: MainAxisSize.min, children: [
+      const Icon(Icons.electric_car, size: 60, color: Color(0xFF00E5FF)),
+      const SizedBox(height: 16),
+      const Text("eConsumo", style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+      const SizedBox(height: 8),
+      const Text("Datos vía Datadis (API oficial de las distribuidoras). Las credenciales se guardan cifradas en este móvil y no salen de él.", style: TextStyle(fontSize: 11, color: Colors.grey), textAlign: TextAlign.center),
+      const SizedBox(height: 24),
+      TextField(controller: _emailCtrl, textCapitalization: TextCapitalization.characters, autocorrect: false, autofillHints: const [AutofillHints.username], textInputAction: TextInputAction.next, decoration: const InputDecoration(labelText: "NIF (usuario Datadis)", border: OutlineInputBorder(), prefixIcon: Icon(Icons.badge))),
+      const SizedBox(height: 16),
+      TextField(controller: _passCtrl, obscureText: !_verPass, autocorrect: false, autofillHints: const [AutofillHints.password], textInputAction: TextInputAction.done, onSubmitted: (_) => _guardarCredencialesYConectar(), decoration: InputDecoration(labelText: "Contraseña de Datadis", border: const OutlineInputBorder(), prefixIcon: const Icon(Icons.lock), suffixIcon: IconButton(icon: Icon(_verPass ? Icons.visibility_off : Icons.visibility), tooltip: _verPass ? "Ocultar" : "Mostrar", onPressed: () => setState(() => _verPass = !_verPass)))),
+      const SizedBox(height: 24),
+      SizedBox(width: double.infinity, child: ElevatedButton(onPressed: _guardarCredencialesYConectar, style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF00E5FF), foregroundColor: Colors.black87, padding: const EdgeInsets.symmetric(vertical: 16)), child: const Text("CONECTAR", style: TextStyle(fontWeight: FontWeight.bold)))),
+    ]))))));
+  }
+
+  Future<void> _guardarCredencialesYConectar() async {
+    final String nif = _emailCtrl.text.trim().toUpperCase().replaceAll(' ', '');
+    final String pass = _passCtrl.text.trim();
+    if (nif.isEmpty || pass.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Falta el NIF o la contraseña de Datadis.'), backgroundColor: Colors.orange));
+      return;
+    }
+    try {
+      await _secureStorage.write(key: 'email', value: nif);
+      await _secureStorage.write(key: 'pass', value: pass);
+    } catch (e) {
+      _addLog("No se pudieron guardar las credenciales cifradas: $e");
+    }
+    if (!mounted) return;
+    setState(() { _email = nif; _pass = pass; _ultimoError = null; _status = "Conectando..."; });
+    _conectarAhora();
+  }
+
+  Widget _tarjetaDesglose() => Container(padding: const EdgeInsets.all(16), decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20), boxShadow: [BoxShadow(color: Colors.grey.withValues(alpha: 0.1), blurRadius: 10)]), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [const Text("TICKET DE COMPRA", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.blueGrey, fontSize: 12)), const Divider(), _filaDesglose("Energía Consumida", _costeEnergia, true), Padding(padding: const EdgeInsets.only(left: 16, bottom: 8), child: Row(children: [Text("${_kwhTotal.toStringAsFixed(1)} kWh procesados", style: const TextStyle(color: Colors.grey, fontSize: 11))])), _filaDesglose("Potencia Fija", _costePotencia, false), _filaDesglose("Gestión y Extras", _cuotaOctopus, false), const Divider(), _filaDesglose("Impuestos (IVA + IE)", (((_costeEnergia + _costePotencia) * _impuestoElectrico + _cuotaOctopus) * _iva) - (_costeEnergia + _costePotencia + _cuotaOctopus), false)]));
   // --- WIDGETS RESTANTES DE LA INTERFAZ ---
-  Widget _tarjetaLogsAparatos() => Card(elevation: 0, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20), side: BorderSide(color: Colors.grey.shade300)), color: Colors.white, child: Column(children: [Padding(padding: const EdgeInsets.all(12), child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [ const Text("HISTORIAL APARATOS", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.blueGrey, fontSize: 12)), Row(children: [ IconButton(icon: const Icon(Icons.download, size: 18, color: Colors.blueGrey), onPressed: _importarDatos, tooltip: "Importar JSON"), IconButton(icon: const Icon(Icons.upload, size: 18, color: Colors.blueGrey), onPressed: _exportarDatos, tooltip: "Exportar JSON"), ],) ])), const Divider(height: 1), Container(height: 150, child: _logsDispositivos.isEmpty ? const Center(child: Text("No hay registros.", style: TextStyle(color: Colors.grey))) : ListView.separated(itemCount: _logsDispositivos.length, separatorBuilder: (c, i) => const Divider(height: 1), itemBuilder: (c, i) { final log = _logsDispositivos[i]; final start = DateTime.parse(log['start']); return ListTile(leading: const Icon(Icons.history, color: Colors.blueGrey), title: Text(log['name'], style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14)), subtitle: Text("${start.day}/${start.month} - ${start.hour.toString().padLeft(2,'0')}:${start.minute.toString().padLeft(2,'0')}"), trailing: IconButton(icon: const Icon(Icons.delete, color: Colors.redAccent, size: 18), onPressed: () { setState(() { _logsDispositivos.removeAt(i); }); _saveDeviceLogs(); }),); },),),]));
-  Widget _tarjetaGraficoVisual() { double maxKwh = 0; for(var d in _desgloseDiario){ if(d['kwh']>maxKwh) maxKwh = d['kwh']; } return Container(padding: const EdgeInsets.all(16), height: 250, decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20), boxShadow: [BoxShadow(color: Colors.grey.withOpacity(0.1), blurRadius: 10)]), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [ const Text("CONSUMO DEL MES (kWh)", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.blueGrey, fontSize: 12)), const SizedBox(height: 16), Expanded(child: BarChart(BarChartData(alignment: BarChartAlignment.spaceAround, maxY: maxKwh > 0 ? maxKwh * 1.2 : 5, barTouchData: BarTouchData(enabled: true, touchTooltipData: BarTouchTooltipData(getTooltipColor: (group) => Colors.black87, tooltipPadding: const EdgeInsets.all(8), tooltipMargin: 8, getTooltipItem: (group, groupIndex, rod, rodIndex) { return BarTooltipItem("${rod.toY.toStringAsFixed(2)} kWh", const TextStyle(color: Colors.cyanAccent, fontWeight: FontWeight.bold, fontSize: 14)); })), titlesData: FlTitlesData(show: true, bottomTitles: AxisTitles(sideTitles: SideTitles(showTitles: true, reservedSize: 22, interval: 5, getTitlesWidget: (v, m) { if (v.toInt() % 5 != 0) return const SizedBox(); return Text(_desgloseDiario[v.toInt()]['fecha'].split('/')[0], style: const TextStyle(fontSize: 10, color: Colors.grey, fontWeight: FontWeight.bold)); })), leftTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)), rightTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)), topTitles: AxisTitles(sideTitles: SideTitles(showTitles: false))), borderData: FlBorderData(show: false), gridData: FlGridData(show: false), barGroups: _desgloseDiario.asMap().entries.map((e) => BarChartGroupData(x: e.key, barRods: [BarChartRodData(toY: e.value['isFuture'] ? 0.05 : e.value['kwh'], color: e.value['isFuture'] ? Colors.grey.shade300 : const Color(0xFF00E5FF), width: 6, borderRadius: BorderRadius.circular(2), backDrawRodData: BackgroundBarChartRodData(show: true, toY: maxKwh > 0 ? maxKwh * 1.2 : 5, color: Colors.grey.shade100))])).toList() ))) ])); }
-  Widget _tarjetaGraficoHorario() { double maxKwh = 0; for(var d in _promedioPorHora){ if(d>maxKwh) maxKwh = d; } return Container(padding: const EdgeInsets.all(16), height: 250, decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20), boxShadow: [BoxShadow(color: Colors.grey.withOpacity(0.1), blurRadius: 10)]), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [ const Text("PERFIL HORARIO MEDIO (kWh)", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.blueGrey, fontSize: 12)), const SizedBox(height: 16), Expanded(child: LineChart(LineChartData(lineBarsData: [LineChartBarData(spots: _promedioPorHora.asMap().entries.map((e) => FlSpot(e.key.toDouble(), e.value)).toList(), isCurved: true, color: Colors.indigoAccent, barWidth: 3, isStrokeCapRound: true, belowBarData: BarAreaData(show: true, color: Colors.indigoAccent.withOpacity(0.2)))], titlesData: FlTitlesData(show: true, bottomTitles: AxisTitles(sideTitles: SideTitles(showTitles: true, interval: 6, reservedSize: 22, getTitlesWidget: (v, m) { if (v.toInt() % 6 != 0) return const SizedBox(); return Text("${v.toInt()}h", style: const TextStyle(fontSize: 10, color: Colors.grey, fontWeight: FontWeight.bold)); })), leftTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)), rightTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)), topTitles: AxisTitles(sideTitles: SideTitles(showTitles: false))), borderData: FlBorderData(show: false), gridData: FlGridData(show: false), lineTouchData: LineTouchData(enabled: true, touchTooltipData: LineTouchTooltipData(getTooltipColor: (group) => Colors.black87, getTooltipItems: (spots) => spots.map((s) => LineTooltipItem("${s.x.toInt()}h: ${s.y.toStringAsFixed(3)} kWh", const TextStyle(color: Colors.indigoAccent, fontWeight: FontWeight.bold))).toList())) ))) ])); }
-  Widget _tarjetaPerfilHorario() => Container(padding: const EdgeInsets.all(16), decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20), boxShadow: [BoxShadow(color: Colors.grey.withOpacity(0.1), blurRadius: 10)]), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Row(children: const [Icon(Icons.insights, size: 16, color: Colors.blueGrey), SizedBox(width: 8), Text("TUS PICOS DE CONSUMO (HORAS)", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.blueGrey, fontSize: 12))]), const Divider(), for (int i = 0; i < _topHoras.length; i++) Padding(padding: const EdgeInsets.symmetric(vertical: 4), child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [Text("${i+1}. Hora: ${_topHoras[i]['hora'].toString().padLeft(2,'0')}:00 - ${_topHoras[i]['hora']+1}:00", style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.black87)), Text("${_topHoras[i]['kwh'].toStringAsFixed(1)} kWh", style: const TextStyle(color: Colors.redAccent, fontWeight: FontWeight.bold))]))]));
+  Widget _tarjetaLogsAparatos() => Card(elevation: 0, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20), side: BorderSide(color: Colors.grey.shade300)), color: Colors.white, child: Column(children: [Padding(padding: const EdgeInsets.all(12), child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [ const Text("HISTORIAL APARATOS", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.blueGrey, fontSize: 12)), Row(children: [ IconButton(icon: const Icon(Icons.download, size: 18, color: Colors.blueGrey), onPressed: _importarDatos, tooltip: "Importar JSON"), IconButton(icon: const Icon(Icons.upload, size: 18, color: Colors.blueGrey), onPressed: _exportarDatos, tooltip: "Exportar JSON"), ],) ])), Padding(padding: const EdgeInsets.symmetric(horizontal: 12), child: Row(children: [Expanded(child: TextField(controller: _deviceCtrl, decoration: const InputDecoration(hintText: "Aparato (p.ej. Lavadora)", isDense: true, border: OutlineInputBorder()), textInputAction: TextInputAction.done, onSubmitted: (_) => _guardarRegistroAparato())), const SizedBox(width: 8), ElevatedButton(onPressed: _guardarRegistroAparato, child: const Text("REGISTRAR"))])), const SizedBox(height: 8), const Divider(height: 1), SizedBox(height: 150, child: _logsDispositivos.isEmpty ? const Center(child: Text("No hay registros.", style: TextStyle(color: Colors.grey))) : ListView.separated(itemCount: _logsDispositivos.length, separatorBuilder: (c, i) => const Divider(height: 1), itemBuilder: (c, i) { final log = _logsDispositivos[i]; final start = DateTime.parse(log['start']); return ListTile(leading: const Icon(Icons.history, color: Colors.blueGrey), title: Text(log['name'], style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14)), subtitle: Text("${start.day}/${start.month} - ${start.hour.toString().padLeft(2,'0')}:${start.minute.toString().padLeft(2,'0')}"), trailing: IconButton(icon: const Icon(Icons.delete, color: Colors.redAccent, size: 18), onPressed: () { setState(() { _logsDispositivos.removeAt(i); }); _saveDeviceLogs(); }),); },),),]));
+  Widget _tarjetaGraficoVisual() { double maxKwh = 0; for(var d in _desgloseDiario){ if(d['kwh']>maxKwh) maxKwh = d['kwh']; } return Container(padding: const EdgeInsets.all(16), height: 250, decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20), boxShadow: [BoxShadow(color: Colors.grey.withValues(alpha: 0.1), blurRadius: 10)]), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [ const Text("CONSUMO DEL MES (kWh)", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.blueGrey, fontSize: 12)), const SizedBox(height: 16), Expanded(child: BarChart(BarChartData(alignment: BarChartAlignment.spaceAround, maxY: maxKwh > 0 ? maxKwh * 1.2 : 5, barTouchData: BarTouchData(enabled: true, touchTooltipData: BarTouchTooltipData(getTooltipColor: (group) => Colors.black87, tooltipPadding: const EdgeInsets.all(8), tooltipMargin: 8, getTooltipItem: (group, groupIndex, rod, rodIndex) { return BarTooltipItem("${rod.toY.toStringAsFixed(2)} kWh", const TextStyle(color: Colors.cyanAccent, fontWeight: FontWeight.bold, fontSize: 14)); })), titlesData: FlTitlesData(show: true, bottomTitles: AxisTitles(sideTitles: SideTitles(showTitles: true, reservedSize: 22, interval: 5, getTitlesWidget: (v, m) { if (v.toInt() % 5 != 0 || v.toInt() < 0 || v.toInt() >= _desgloseDiario.length) return const SizedBox(); return Text(_desgloseDiario[v.toInt()]['fecha'].split('/')[0], style: const TextStyle(fontSize: 10, color: Colors.grey, fontWeight: FontWeight.bold)); })), leftTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)), rightTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)), topTitles: AxisTitles(sideTitles: SideTitles(showTitles: false))), borderData: FlBorderData(show: false), gridData: FlGridData(show: false), barGroups: _desgloseDiario.asMap().entries.map((e) => BarChartGroupData(x: e.key, barRods: [BarChartRodData(toY: e.value['isFuture'] ? 0.05 : e.value['kwh'], color: e.value['isFuture'] ? Colors.grey.shade300 : const Color(0xFF00E5FF), width: 6, borderRadius: BorderRadius.circular(2), backDrawRodData: BackgroundBarChartRodData(show: true, toY: maxKwh > 0 ? maxKwh * 1.2 : 5, color: Colors.grey.shade100))])).toList() ))) ])); }
+  Widget _tarjetaGraficoHorario() { double maxKwh = 0; for(var d in _promedioPorHora){ if(d>maxKwh) maxKwh = d; } return Container(padding: const EdgeInsets.all(16), height: 250, decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20), boxShadow: [BoxShadow(color: Colors.grey.withValues(alpha: 0.1), blurRadius: 10)]), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [ const Text("PERFIL HORARIO MEDIO (kWh)", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.blueGrey, fontSize: 12)), const SizedBox(height: 16), Expanded(child: LineChart(LineChartData(lineBarsData: [LineChartBarData(spots: _promedioPorHora.asMap().entries.map((e) => FlSpot(e.key.toDouble(), e.value)).toList(), isCurved: true, color: Colors.indigoAccent, barWidth: 3, isStrokeCapRound: true, belowBarData: BarAreaData(show: true, color: Colors.indigoAccent.withValues(alpha: 0.2)))], titlesData: FlTitlesData(show: true, bottomTitles: AxisTitles(sideTitles: SideTitles(showTitles: true, interval: 6, reservedSize: 22, getTitlesWidget: (v, m) { if (v.toInt() % 6 != 0) return const SizedBox(); return Text("${v.toInt()}h", style: const TextStyle(fontSize: 10, color: Colors.grey, fontWeight: FontWeight.bold)); })), leftTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)), rightTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)), topTitles: AxisTitles(sideTitles: SideTitles(showTitles: false))), borderData: FlBorderData(show: false), gridData: FlGridData(show: false), lineTouchData: LineTouchData(enabled: true, touchTooltipData: LineTouchTooltipData(getTooltipColor: (group) => Colors.black87, getTooltipItems: (spots) => spots.map((s) => LineTooltipItem("${s.x.toInt()}h: ${s.y.toStringAsFixed(3)} kWh", const TextStyle(color: Colors.indigoAccent, fontWeight: FontWeight.bold))).toList())) ))) ])); }
+  Widget _tarjetaPerfilHorario() => Container(padding: const EdgeInsets.all(16), decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(20), boxShadow: [BoxShadow(color: Colors.grey.withValues(alpha: 0.1), blurRadius: 10)]), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Row(children: const [Icon(Icons.insights, size: 16, color: Colors.blueGrey), SizedBox(width: 8), Text("TUS PICOS DE CONSUMO (HORAS)", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.blueGrey, fontSize: 12))]), const Divider(), for (int i = 0; i < _topHoras.length; i++) Padding(padding: const EdgeInsets.symmetric(vertical: 4), child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [Text("${i+1}. Hora: ${_topHoras[i]['hora'].toString().padLeft(2,'0')}:00 - ${_topHoras[i]['hora']+1}:00", style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.black87)), Text("${_topHoras[i]['kwh'].toStringAsFixed(1)} kWh", style: const TextStyle(color: Colors.redAccent, fontWeight: FontWeight.bold))]))]));
   Widget _filaDesglose(String t, double c, bool b) => Padding(padding: const EdgeInsets.symmetric(vertical: 4), child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [Text(t, style: TextStyle(fontWeight: b ? FontWeight.bold : FontWeight.normal)), Text("${c.toStringAsFixed(2)} €", style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14))]));
-  Widget _tarjetaPrediccion() { double totalEuros = ((_costeEnergia + _costePotencia) * _impuestoElectrico + _cuotaOctopus) * _iva; int diasRegistrados = _fetchEnd.difference(_cycleStart).inDays + 1; int diasTotales = _cycleEnd.difference(_cycleStart).inDays; double pred = diasRegistrados > 0 ? (totalEuros / diasRegistrados) * diasTotales : 0.0; return Card(color: Colors.white, elevation: 2, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20), side: BorderSide(color: Colors.indigo.shade200)), child: Padding(padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8), child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [Row(children: [const Icon(Icons.trending_up, color: Colors.indigo, size: 24), const SizedBox(width: 12), Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [const Text("PREDICCIÓN FIN DE CICLO", style: TextStyle(color: Colors.grey, fontWeight: FontWeight.bold, fontSize: 11, letterSpacing: 0.5)), Text("${pred.toStringAsFixed(2)} €", style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900, color: Colors.indigo)),],),],)],),),); }
-  Widget _tarjetaInfoFlexi() => Container(padding: const EdgeInsets.all(16), decoration: BoxDecoration(color: const Color(0xFFE0F7FA), border: Border.all(color: const Color(0xFF00E5FF).withOpacity(0.5)), borderRadius: BorderRadius.circular(20)), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Row(children: const [Icon(Icons.ev_station, color: Colors.indigo, size: 20), SizedBox(width: 8), Text("Estrategia Leapmotor + Flexi", style: TextStyle(color: Colors.indigo, fontWeight: FontWeight.bold, fontSize: 14))]), const SizedBox(height: 12), const Text("El sistema ahora evalúa tu histórico al milímetro. Recuerda: para llenar los 67.2kWh de tu Leapmotor al precio más barato, carga de 00:00 a 08:00 o los fines de semana.", style: TextStyle(fontSize: 12, color: Colors.black87)), const SizedBox(height: 8), const Text("ℹ️ El mercado OMIE subasta la luz a las 12:00h y los precios definitivos para el día siguiente se publican en E-SIOS a partir de las 20:30h.", style: TextStyle(fontSize: 10, fontStyle: FontStyle.italic, color: Colors.blueGrey)), const SizedBox(height: 16), SizedBox(width: double.infinity, child: ElevatedButton.icon(onPressed: _imprimirMasterPlanEV, icon: const Icon(Icons.print, color: Colors.white), label: const Text("IMPRIMIR MASTERPLAN", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)), style: ElevatedButton.styleFrom(backgroundColor: Colors.indigo, padding: const EdgeInsets.symmetric(vertical: 12))))]));
+  Widget _tarjetaPrediccion() { double totalEuros = ((_costeEnergia + _costePotencia) * _impuestoElectrico + _cuotaOctopus) * _iva; int diasRegistrados = _diasCalculo > 0 ? _diasCalculo : (_fetchEnd.difference(_cycleStart).inDays + 1); int diasTotales = _cycleEnd.difference(_cycleStart).inDays; double pred = diasRegistrados > 0 ? (totalEuros / diasRegistrados) * diasTotales : 0.0; return Card(color: Colors.white, elevation: 2, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20), side: BorderSide(color: Colors.indigo.shade200)), child: Padding(padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8), child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [Row(children: [const Icon(Icons.trending_up, color: Colors.indigo, size: 24), const SizedBox(width: 12), Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [const Text("PREDICCIÓN FIN DE CICLO", style: TextStyle(color: Colors.grey, fontWeight: FontWeight.bold, fontSize: 11, letterSpacing: 0.5)), Text("${pred.toStringAsFixed(2)} €", style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900, color: Colors.indigo)),],),],)],),),); }
+  Widget _tarjetaInfoFlexi() => Container(padding: const EdgeInsets.all(16), decoration: BoxDecoration(color: const Color(0xFFE0F7FA), border: Border.all(color: const Color(0xFF00E5FF).withValues(alpha: 0.5)), borderRadius: BorderRadius.circular(20)), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Row(children: const [Icon(Icons.ev_station, color: Colors.indigo, size: 20), SizedBox(width: 8), Text("Estrategia Leapmotor + Relax", style: TextStyle(color: Colors.indigo, fontWeight: FontWeight.bold, fontSize: 14))]), const SizedBox(height: 12),         const Text("Con tu Relax el precio es el mismo las 24 h: carga cuando te convenga. La potencia valle (5,7 kW) manda de 00:00 a 08:00 y fines de semana. Si algún día pasas a Flexi/PVPC, esas horas serán las baratas para llenar los 67,1 kWh del Leapmotor.", style: TextStyle(fontSize: 12, color: Colors.black87)), const SizedBox(height: 8), const Text("ℹ️ El mercado OMIE subasta la luz a las 12:00h y los precios definitivos para el día siguiente se publican en E-SIOS a partir de las 20:30h.", style: TextStyle(fontSize: 10, fontStyle: FontStyle.italic, color: Colors.blueGrey)), const SizedBox(height: 16), SizedBox(width: double.infinity, child: ElevatedButton.icon(onPressed: _imprimirMasterPlanEV, icon: const Icon(Icons.print, color: Colors.white), label: const Text("IMPRIMIR MASTERPLAN", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)), style: ElevatedButton.styleFrom(backgroundColor: Colors.indigo, padding: const EdgeInsets.symmetric(vertical: 12))))]));
 }

@@ -11,7 +11,8 @@ datos oficiales. Proyecto personal y de código abierto.
 - **Factura estimada del ciclo** (energía + potencia + bono social + alquiler +
   impuestos), verificada al céntimo contra facturas reales de Octopus Energy.
 - **Comparador de tarifas de factura completa** con el consumo horario real del ciclo
-  (PVPC vía E-SIOS/REE, Octopus Relax/Flexi/3 Periodos, Iberdrola Noche).
+  (PVPC y Flexi con precio horario real vía E-SIOS/REE, Octopus Relax/Octopus 3,
+  Iberdrola Online 3 Periodos). Tablas actualizadas el 15/12/2026.
 - **Exportación CSV** en formato i-DE para el comparador oficial de la CNMC.
 - **Widget de escritorio** nativo: fechas del ciclo, € gastados, kWh, predicción de
   fin de ciclo, gráfica de los últimos 7 días y periodo tarifario actual
@@ -28,8 +29,9 @@ Ver [PRIVACY.md](PRIVACY.md).
 ## Compilación
 
 ```bash
-flutter clean && flutter pub get && flutter build apk --profile
-# APK: build/app/outputs/flutter-apk/app-profile.apk
+flutter clean && flutter pub get && flutter build appbundle --release
+# AAB: build/app/outputs/bundle/release/app-release.aab
+# Firma release: android/key.properties + upload-keystore.jks (fuera de git)
 ```
 
 Toolchain: Flutter 3.44.3 (stable), Android SDK 36, Java 17.
